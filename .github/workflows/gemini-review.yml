@@ -1,0 +1,64 @@
+name: 'Gemini PR Review'
+
+on:
+  pull_request:
+    types: [opened, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number }}'
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        contains(github.event.comment.body, '@gemini-cli /review') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Acknowledge request
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh pr comment "$PR_NUMBER" --body "🤖 已收到审查请求，正在分析此 PR 的代码变更，请稍候..."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Gemini PR Review
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          REPOSITORY: ${{ github.repository }}
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          prompt: |
+            You are a senior software engineer reviewing Pull Request #${{ github.event.pull_request.number || github.event.issue.number }} in repository ${{ github.repository }}.
+            Use the `gh` CLI (authenticated via GH_TOKEN) to inspect the PR and post your review.
+
+            Steps:
+            1. Run `gh pr view "$PR_NUMBER" --json title,body,author,baseRefName,headRefName,files` to get PR metadata.
+            2. Run `gh pr diff "$PR_NUMBER"` to read all code changes.
+            3. Review the changes in priority order:
+               - Correctness (bugs, edge cases, logic errors)
+               - Security (vulnerabilities, auth flaws, hardcoded secrets)
+               - Performance and maintainability
+            4. Post a clear, structured review in Simplified Chinese using `gh pr comment "$PR_NUMBER" --body-file -` with specific file paths, line numbers, and concrete fix suggestions. Do NOT approve or request changes.
