@@ -1,0 +1,89 @@
+name: 'Gemini PR Review'
+
+on:
+  pull_request:
+    types: [opened, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        contains(github.event.comment.body, '@gemini-cli /review') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number }}'
+      cancel-in-progress: false
+
+    steps:
+      - name: Acknowledge request
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh pr comment "$PR_NUMBER" --body "🤖 已收到审查请求，正在分析此 PR 的代码变更，请稍候..."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Collect PR metadata and diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          gh pr view "$PR_NUMBER" --json title,body,author,baseRefName,headRefName,files > pr_meta.json
+          gh pr diff "$PR_NUMBER" | head -c 100000 > pr_diff.patch
+          ls -lh pr_meta.json pr_diff.patch
+
+      - name: Run Gemini PR Review
+        id: gemini_review
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_debug: true
+          settings: |-
+            {
+              "model": {
+                "maxSessionTurns": 15
+              }
+            }
+          prompt: |
+            You are a senior software engineer reviewing Pull Request #${{ github.event.pull_request.number || github.event.issue.number }} in repository ${{ github.repository }}.
+            Read `pr_meta.json` and `pr_diff.patch` in the current directory to understand the PR context and code changes.
+            Do NOT run `gh` commands or post comments yourself.
+
+            Review the changes in priority order:
+            1. Correctness (bugs, edge cases, logic errors)
+            2. Security (vulnerabilities, auth flaws, hardcoded secrets)
+            3. Performance and maintainability
+
+            Output ONLY your final review in Simplified Chinese Markdown, including specific file paths, line numbers, and concrete fix suggestions.
+
+      - name: Post review comment
+        if: always() && steps.gemini_review.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          REVIEW_SUMMARY: ${{ steps.gemini_review.outputs.summary }}
+        run: |
+          if [ -n "$REVIEW_SUMMARY" ]; then
+            printf '%s\n' "$REVIEW_SUMMARY" > review_comment.md
+            gh pr comment "$PR_NUMBER" --body-file review_comment.md
+          else
+            gh pr comment "$PR_NUMBER" --body "⚠️ Gemini 已完成运行但未返回审查文本，请查看 Actions 日志。"
+          fi
