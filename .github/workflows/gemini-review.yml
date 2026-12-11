@@ -11,10 +11,6 @@ permissions:
   pull-requests: write
   issues: write
 
-concurrency:
-  group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number }}'
-  cancel-in-progress: true
-
 jobs:
   review:
     if: >-
@@ -27,6 +23,9 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number }}'
+      cancel-in-progress: false
 
     steps:
       - name: Acknowledge request
@@ -40,25 +39,51 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Collect PR metadata and diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          gh pr view "$PR_NUMBER" --json title,body,author,baseRefName,headRefName,files > pr_meta.json
+          gh pr diff "$PR_NUMBER" | head -c 100000 > pr_diff.patch
+          ls -lh pr_meta.json pr_diff.patch
+
       - name: Run Gemini PR Review
+        id: gemini_review
         uses: google-github-actions/run-gemini-cli@v0
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_TOKEN: ${{ github.token }}
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
-          REPOSITORY: ${{ github.repository }}
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_debug: true
+          settings: |-
+            {
+              "model": {
+                "maxSessionTurns": 15
+              }
+            }
           prompt: |
             You are a senior software engineer reviewing Pull Request #${{ github.event.pull_request.number || github.event.issue.number }} in repository ${{ github.repository }}.
-            Use the `gh` CLI (authenticated via GH_TOKEN) to inspect the PR and post your review.
+            Read `pr_meta.json` and `pr_diff.patch` in the current directory to understand the PR context and code changes.
+            Do NOT run `gh` commands or post comments yourself.
 
-            Steps:
-            1. Run `gh pr view "$PR_NUMBER" --json title,body,author,baseRefName,headRefName,files` to get PR metadata.
-            2. Run `gh pr diff "$PR_NUMBER"` to read all code changes.
-            3. Review the changes in priority order:
-               - Correctness (bugs, edge cases, logic errors)
-               - Security (vulnerabilities, auth flaws, hardcoded secrets)
-               - Performance and maintainability
-            4. Post a clear, structured review in Simplified Chinese using `gh pr comment "$PR_NUMBER" --body-file -` with specific file paths, line numbers, and concrete fix suggestions. Do NOT approve or request changes.
+            Review the changes in priority order:
+            1. Correctness (bugs, edge cases, logic errors)
+            2. Security (vulnerabilities, auth flaws, hardcoded secrets)
+            3. Performance and maintainability
+
+            Output ONLY your final review in Simplified Chinese Markdown, including specific file paths, line numbers, and concrete fix suggestions.
+
+      - name: Post review comment
+        if: always() && steps.gemini_review.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          REVIEW_SUMMARY: ${{ steps.gemini_review.outputs.summary }}
+        run: |
+          if [ -n "$REVIEW_SUMMARY" ]; then
+            printf '%s\n' "$REVIEW_SUMMARY" > review_comment.md
+            gh pr comment "$PR_NUMBER" --body-file review_comment.md
+          else
+            gh pr comment "$PR_NUMBER" --body "⚠️ Gemini 已完成运行但未返回审查文本，请查看 Actions 日志。"
+          fi
